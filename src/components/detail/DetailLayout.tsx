@@ -19,6 +19,7 @@ export function DetailLayout({ symbol }: { symbol: string }) {
         <Suspense
           fallback={
             <ChartFallback
+              symbol={symbol}
               className="detail-chart"
               plotClassName="detail-chart-plot"
             />
