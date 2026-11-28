@@ -1,9 +1,23 @@
+import { createActor } from 'xstate';
+
 import { useMarketHealthStore } from '../../stores/marketHealth';
+import {
+  createConnectionMachine,
+  toConnectionStatus,
+  type ConnectionActor,
+  type ConnectionHealthPatch,
+  type ConnectionPort,
+  type ConnectionStatus,
+} from './connectionMachine';
+
+export {
+  CONNECTION_STATUS,
+  type ConnectionHealthPatch,
+  type ConnectionStatus,
+} from './connectionMachine';
 
 // single multiplexed combined-stream endpoint
 const STREAM_URL = 'wss://stream.binance.com:9443/stream';
-const RECONNECT_BASE_MS = 1_000;
-const RECONNECT_MAX_MS = 30_000;
 const DEFAULT_WATCHDOG_MS = 30_000;
 const MESSAGE_WINDOW_MS = 1_000;
 const MESSAGE_WINDOW_CAPACITY = 2_048;
@@ -11,19 +25,6 @@ const MESSAGE_WINDOW_CAPACITY = 2_048;
 // numeric readyState values keep module import safe where WebSocket is absent
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
-
-export const CONNECTION_STATUS = {
-  Uninstantiated: 'uninstantiated',
-  Connecting: 'connecting',
-  Open: 'open',
-  Closing: 'closing',
-  Closed: 'closed',
-  Disconnected: 'disconnected',
-  Reconnecting: 'reconnecting',
-} as const;
-
-export type ConnectionStatus =
-  (typeof CONNECTION_STATUS)[keyof typeof CONNECTION_STATUS];
 
 type MessageHandler = (data: unknown) => void;
 type StatusHandler = (status: ConnectionStatus) => void;
@@ -34,13 +35,6 @@ type TimeoutHandle = unknown;
 export interface BinanceWebSocketTimers {
   setTimeout?: (callback: () => void, delay: number) => TimeoutHandle;
   clearTimeout?: (handle: TimeoutHandle) => void;
-}
-
-export interface ConnectionHealthPatch {
-  status: ConnectionStatus;
-  reconnectAttempt: number;
-  nextReconnectAt: number | null;
-  isStale?: boolean;
 }
 
 export interface BinanceWebSocketOptions extends BinanceWebSocketTimers {
@@ -103,19 +97,19 @@ export class BinanceWebSocketManager {
   // registered twice and still only receive one call per frame
   private subscriptions: Map<string, Map<MessageHandler, number>> = new Map();
   private statusHandlers: Set<StatusHandler> = new Set();
-  private status: ConnectionStatus = CONNECTION_STATUS.Uninstantiated;
   private messageId = 1;
 
-  private isIntentionallyDisconnected = false;
-  private isPaused = false;
-  private reconnectAttempt = 0;
-  private nextReconnectAt: number | null = null;
   private reconnectTimer: TimeoutHandle | null = null;
   private watchdogTimer: TimeoutHandle | null = null;
   private lastMessageAt: number | null = null;
   private messageWindow: number[] = [];
   private visibilityHandler: (() => void) | null = null;
   private visibilityCleanup: (() => void) | null = null;
+
+  private readonly actor: ConnectionActor;
+  // status visible to handlers while an action is publishing; at rest the
+  // actor snapshot is the source of truth
+  private publishing: ConnectionHealthPatch | null = null;
 
   private readonly socketFactory: SocketFactory;
   private readonly scheduleTimeout: (
@@ -134,45 +128,45 @@ export class BinanceWebSocketManager {
     this.now = options.now ?? (() => Date.now());
     this.watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
     this.healthPublisher = options.publishHealth ?? (() => {});
+
+    this.actor = createActor(
+      createConnectionMachine(this.createConnectionPort()),
+    );
+    this.actor.start();
   }
 
   connect(): void {
-    this.isIntentionallyDisconnected = false;
-    this.isPaused = false;
-    this.clearReconnectTimer();
-
-    const current = this.socket;
-    if (
-      current &&
-      (current.readyState === SOCKET_CONNECTING ||
-        current.readyState === SOCKET_OPEN)
-    ) {
-      return;
-    }
-
-    if (current) {
-      // abandon a closing socket without letting its events reach the new one
-      this.socket = null;
-      this.socketGeneration += 1;
-    }
-
-    this.openSocket();
+    this.actor.send({ type: 'CONNECT' });
   }
 
-  private openSocket(): void {
+  private createConnectionPort(): ConnectionPort {
+    return {
+      openSocket: () => this.openSocket(),
+      closeSocket: (code, reason) => this.closeSocket(code, reason),
+      detachSocket: () => this.detachSocket(),
+      hasLiveSocket: () => this.hasLiveSocket(),
+      resubscribe: () => this.resubscribeAll(),
+      hasSubscriptions: () => this.subscriptions.size > 0,
+      now: () => this.now(),
+      scheduleReconnect: (delayMs) => this.scheduleReconnectTimer(delayMs),
+      cancelReconnect: () => this.clearReconnectTimer(),
+      armWatchdog: () => this.armWatchdogForActiveSocket(),
+      cancelWatchdog: () => this.clearWatchdogTimer(),
+      publishStatus: (patch) => this.publishStatus(patch),
+    };
+  }
+
+  private openSocket(): boolean {
     let socket: WebSocket;
     try {
       socket = this.socketFactory(STREAM_URL);
     } catch {
-      this.setStatus(CONNECTION_STATUS.Disconnected);
-      this.scheduleReconnect();
-      return;
+      return false;
     }
 
     const generation = this.socketGeneration + 1;
     this.socketGeneration = generation;
     this.socket = socket;
-    this.setStatus(CONNECTION_STATUS.Connecting);
 
     socket.addEventListener('open', () => {
       this.handleOpen(socket, generation);
@@ -190,20 +184,12 @@ export class BinanceWebSocketManager {
       this.handleError(socket, generation);
     });
 
-    // cover the handshake too: a socket that never opens would otherwise sit
-    // in CONNECTING forever with no deadline
-    this.armWatchdog(socket, generation);
+    return true;
   }
 
   private handleOpen(socket: WebSocket, generation: number): void {
     if (!this.isActiveSocket(socket, generation)) return;
-
-    this.reconnectAttempt = 0;
-    this.nextReconnectAt = null;
-    this.clearReconnectTimer();
-    this.setStatus(CONNECTION_STATUS.Open, { isStale: false });
-    this.resubscribeAll();
-    this.armWatchdog(socket, generation);
+    this.actor.send({ type: 'OPEN' });
   }
 
   private handleMessage(
@@ -251,41 +237,17 @@ export class BinanceWebSocketManager {
     this.socket = null;
     this.socketGeneration += 1;
     this.clearWatchdogTimer();
-    this.nextReconnectAt = null;
-
-    if (this.isPaused || this.isIntentionallyDisconnected) {
-      this.setStatus(CONNECTION_STATUS.Closed);
-      return;
-    }
-
-    this.setStatus(CONNECTION_STATUS.Disconnected);
-    this.scheduleReconnect();
+    this.actor.send({ type: 'CLOSE' });
   }
 
   private handleError(socket: WebSocket, generation: number): void {
     if (!this.isActiveSocket(socket, generation)) return;
     // the close event drives reconnection; wait for it (watchdog covers hangs)
-    this.setStatus(CONNECTION_STATUS.Disconnected);
+    this.actor.send({ type: 'ERROR' });
   }
 
   disconnect(): void {
-    this.isIntentionallyDisconnected = true;
-    this.isPaused = false;
-    this.clearReconnectTimer();
-    this.clearWatchdogTimer();
-
-    const socket = this.socket;
-    this.socket = null;
-    if (socket) {
-      this.socketGeneration += 1;
-      try {
-        socket.close();
-      } catch {
-        // already closed sockets can throw in some runtimes
-      }
-    }
-
-    this.setStatus(CONNECTION_STATUS.Closed);
+    this.actor.send({ type: 'DISCONNECT' });
   }
 
   forceDisconnect(): void {
@@ -293,26 +255,7 @@ export class BinanceWebSocketManager {
   }
 
   scheduleReconnect(): void {
-    if (this.isIntentionallyDisconnected || this.isPaused) return;
-    if (this.reconnectTimer !== null) return;
-    if (this.hasLiveSocket()) return;
-
-    const attempt = this.reconnectAttempt + 1;
-    const delay = Math.min(
-      RECONNECT_BASE_MS * 2 ** (attempt - 1),
-      RECONNECT_MAX_MS,
-    );
-    this.reconnectAttempt = attempt;
-    this.nextReconnectAt = this.now() + delay;
-
-    this.reconnectTimer = this.scheduleTimeout(() => {
-      this.reconnectTimer = null;
-      this.nextReconnectAt = null;
-      if (this.isIntentionallyDisconnected || this.isPaused) return;
-      this.connect();
-    }, delay);
-
-    this.setStatus(CONNECTION_STATUS.Reconnecting);
+    this.actor.send({ type: 'SCHEDULE_RECONNECT' });
   }
 
   subscribe(streamName: string, handler: MessageHandler): () => void {
@@ -384,29 +327,11 @@ export class BinanceWebSocketManager {
   }
 
   pause(): void {
-    this.isPaused = true;
-    this.clearReconnectTimer();
-    this.clearWatchdogTimer();
-
-    const socket = this.socket;
-    this.socket = null;
-    if (socket) {
-      this.socketGeneration += 1;
-      try {
-        socket.close();
-      } catch {
-        // already closed sockets can throw in some runtimes
-      }
-    }
-
-    this.setStatus(CONNECTION_STATUS.Closed);
+    this.actor.send({ type: 'PAUSE' });
   }
 
   resume(): void {
-    this.isPaused = false;
-    this.isIntentionallyDisconnected = false;
-    if (this.subscriptions.size === 0) return;
-    this.connect();
+    this.actor.send({ type: 'RESUME' });
   }
 
   onStatusChange(handler: StatusHandler): () => void {
@@ -415,7 +340,10 @@ export class BinanceWebSocketManager {
   }
 
   getStatus(): ConnectionStatus {
-    return this.status;
+    return (
+      this.publishing?.status ??
+      toConnectionStatus(this.actor.getSnapshot().value)
+    );
   }
 
   getConnectionMetrics(): ConnectionMetrics {
@@ -432,12 +360,19 @@ export class BinanceWebSocketManager {
     }
     this.messageWindow.length = kept;
 
+    const snapshot = this.actor.getSnapshot();
+    const published = this.publishing;
+
     return {
-      status: this.status,
+      status: published ? published.status : toConnectionStatus(snapshot.value),
       messagesPerSecond: kept,
       lastMessageAt: this.lastMessageAt,
-      reconnectAttempt: this.reconnectAttempt,
-      nextReconnectAt: this.nextReconnectAt,
+      reconnectAttempt: published
+        ? published.reconnectAttempt
+        : snapshot.context.reconnectAttempt,
+      nextReconnectAt: published
+        ? published.nextReconnectAt
+        : snapshot.context.nextReconnectAt,
     };
   }
 
@@ -447,13 +382,14 @@ export class BinanceWebSocketManager {
 
     const handler = () => {
       if (typeof document === 'undefined') return;
+      const phase = this.actor.getSnapshot().value;
       if (document.hidden) {
         // an intentional disconnect stays in charge; hiding must not re-arm it
-        if (!this.isIntentionallyDisconnected) this.pause();
+        if (phase !== 'closed') this.pause();
         return;
       }
       // resume only a visibility pause, never an intentional disconnect
-      if (this.isPaused && !this.isIntentionallyDisconnected) this.resume();
+      if (phase === 'paused') this.resume();
     };
 
     document.addEventListener('visibilitychange', handler);
@@ -473,18 +409,18 @@ export class BinanceWebSocketManager {
     return cleanup;
   }
 
-  private setStatus(
-    status: ConnectionStatus,
-    extra: Partial<ConnectionHealthPatch> = {},
-  ): void {
-    this.status = status;
-    this.statusHandlers.forEach((handler) => handler(status));
-    this.healthPublisher({
-      status: this.status,
-      reconnectAttempt: this.reconnectAttempt,
-      nextReconnectAt: this.nextReconnectAt,
-      ...extra,
-    });
+  private publishStatus(patch: ConnectionHealthPatch): void {
+    const previous = this.publishing;
+    this.publishing = patch;
+    try {
+      this.statusHandlers.forEach((handler) => handler(patch.status));
+      this.healthPublisher(patch);
+    } catch (error) {
+      // a throwing subscriber must not error the connection actor
+      globalThis.reportError?.(error);
+    } finally {
+      this.publishing = previous;
+    }
   }
 
   private isActiveSocket(socket: WebSocket, generation: number): boolean {
@@ -507,36 +443,26 @@ export class BinanceWebSocketManager {
     this.messageWindow.push(timestamp);
   }
 
+  private armWatchdogForActiveSocket(): void {
+    const socket = this.socket;
+    if (!socket) return;
+    this.armWatchdog(socket, this.socketGeneration);
+  }
+
   private armWatchdog(socket: WebSocket, generation: number): void {
     this.clearWatchdogTimer();
     this.watchdogTimer = this.scheduleTimeout(() => {
-      this.handleWatchdog(socket, generation);
+      this.watchdogTimer = null;
+      if (!this.isActiveSocket(socket, generation)) return;
+      this.actor.send({ type: 'WATCHDOG' });
     }, this.watchdogMs);
   }
 
-  private handleWatchdog(socket: WebSocket, generation: number): void {
-    this.watchdogTimer = null;
-    if (!this.isActiveSocket(socket, generation)) return;
-
-    // detach before closing so the socket's own close/error cannot trigger a
-    // second reconnect flow for the same failure
-    this.socket = null;
-    this.socketGeneration += 1;
-    this.clearReconnectTimer();
-
-    try {
-      socket.close(4000, 'heartbeat timeout');
-    } catch {
-      // already closed sockets can throw in some runtimes
-    }
-
-    if (this.isPaused || this.isIntentionallyDisconnected) {
-      this.setStatus(CONNECTION_STATUS.Closed);
-      return;
-    }
-
-    this.setStatus(CONNECTION_STATUS.Disconnected, { isStale: true });
-    this.scheduleReconnect();
+  private scheduleReconnectTimer(delayMs: number): void {
+    this.reconnectTimer = this.scheduleTimeout(() => {
+      this.reconnectTimer = null;
+      this.actor.send({ type: 'RECONNECT' });
+    }, delayMs);
   }
 
   private clearReconnectTimer(): void {
@@ -544,13 +470,30 @@ export class BinanceWebSocketManager {
       this.cancelTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.nextReconnectAt = null;
   }
 
   private clearWatchdogTimer(): void {
     if (this.watchdogTimer !== null) {
       this.cancelTimeout(this.watchdogTimer);
       this.watchdogTimer = null;
+    }
+  }
+
+  private detachSocket(): void {
+    if (!this.socket) return;
+    this.socket = null;
+    this.socketGeneration += 1;
+  }
+
+  private closeSocket(code?: number, reason?: string): void {
+    const socket = this.socket;
+    this.socket = null;
+    if (!socket) return;
+    this.socketGeneration += 1;
+    try {
+      socket.close(code, reason);
+    } catch {
+      // already closed sockets can throw in some runtimes
     }
   }
 }
