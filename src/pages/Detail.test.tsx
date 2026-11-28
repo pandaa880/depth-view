@@ -106,7 +106,7 @@ describe('Detail page', () => {
     expect(screen.getByText('76,000.00')).toBeTruthy();
     expect(screen.getByText('74,000.50')).toBeTruthy();
     expect(screen.getByText('1.23B')).toBeTruthy();
-    expect(screen.getByTestId('chart').textContent).toBe('BTCUSDT');
+    expect((await screen.findByTestId('chart')).textContent).toBe('BTCUSDT');
     expect(screen.getByTestId('book').textContent).toBe('BTCUSDT');
     expect(screen.getByTestId('tape').textContent).toBe('BTCUSDT');
   });
