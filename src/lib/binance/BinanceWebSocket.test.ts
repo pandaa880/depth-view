@@ -328,6 +328,46 @@ describe('connection lifecycle', () => {
       harness.timers.runNext();
     }
   });
+
+  it('exposes the published reconnect state to status handlers', () => {
+    const harness = createHarness();
+    harness.manager.connect();
+    harness.socket().emitClose();
+
+    const seen: Array<{ status: string; nextReconnectAt: number | null }> = [];
+    const stop = harness.manager.onStatusChange((status) => {
+      seen.push({
+        status,
+        nextReconnectAt: harness.manager.getConnectionMetrics().nextReconnectAt,
+      });
+    });
+
+    harness.manager.disconnect();
+    stop();
+
+    expect(seen).toContainEqual({ status: 'closed', nextReconnectAt: null });
+  });
+
+  it('keeps the connection usable when a status handler throws', () => {
+    const harness = createHarness();
+    const reportError = vi.fn();
+    vi.stubGlobal('reportError', reportError);
+
+    try {
+      harness.manager.onStatusChange(() => {
+        throw new Error('subscriber failed');
+      });
+
+      harness.manager.connect();
+      expect(harness.manager.getStatus()).toBe('connecting');
+
+      harness.manager.disconnect();
+      expect(harness.manager.getStatus()).toBe('closed');
+      expect(reportError).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('subscription bookkeeping', () => {
