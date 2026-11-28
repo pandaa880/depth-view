@@ -130,8 +130,10 @@ export function TradeList({ symbol, trades, feedState }: TradeListProps) {
             {isEmpty ? (
               <SkeletonRows />
             ) : (
-              trades.map((trade) => (
-                <TradeRow key={trade.id} symbol={symbol} trade={trade} />
+              // keyed by slot so new trades rewrite rows in place instead of
+              // pushing existing rows down
+              trades.map((trade, slot) => (
+                <TradeRow key={`trade-${slot}`} symbol={symbol} trade={trade} />
               ))
             )}
           </tbody>

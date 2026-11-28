@@ -153,9 +153,11 @@ const Ladder = memo(function Ladder({
             ? Array.from({ length: LEVELS_PER_SIDE }, (_, index) => (
                 <SkeletonRow key={`skeleton-${index}`} side={side} />
               ))
-            : shown.map((level) => (
+            : // keyed by slot so rows stay in place and only their text
+              // changes when levels move; price keys shift the DOM rows
+              shown.map((level, slot) => (
                 <OrderBookRow
-                  key={level.price}
+                  key={`level-${slot}`}
                   symbol={symbol}
                   side={side}
                   level={level}
