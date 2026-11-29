@@ -2,6 +2,12 @@ import { useMarketStats } from '../../hooks/useMarketStats';
 import { BackLink } from './BackLink';
 import { ConnectionDetails } from '../status/ConnectionDetails';
 import { Metric } from '../ui/Metric';
+import { StableValue } from '../ui/StableValue';
+
+// typical widest values, e.g. `76,000.00` / `0.00001234`, `▲ +12.34%`, `1.23B`
+const PRICE_CHARS = 10;
+const CHANGE_CHARS = 9;
+const VOLUME_CHARS = 6;
 
 type DetailHeaderProps = {
   symbol: string;
@@ -22,7 +28,12 @@ export function DetailHeader({ symbol, baseAsset }: DetailHeaderProps) {
         </h1>
 
         <div className="detail-price" aria-label="Last price">
-          <span className="detail-price-value numeric">{stats.lastPrice}</span>
+          <StableValue
+            minChars={PRICE_CHARS}
+            className="detail-price-value numeric"
+          >
+            {stats.lastPrice}
+          </StableValue>
           <span
             className="detail-change numeric"
             data-up={stats.changeTone === 'up' || undefined}
@@ -30,17 +41,27 @@ export function DetailHeader({ symbol, baseAsset }: DetailHeaderProps) {
             data-flat={stats.changeTone === 'flat' || undefined}
             aria-label="24 hour change"
           >
-            {stats.changeArrow && (
-              <span aria-hidden="true">{stats.changeArrow} </span>
-            )}
-            {stats.changeText}
+            <StableValue minChars={CHANGE_CHARS}>
+              {stats.changeArrow && (
+                <span aria-hidden="true">{stats.changeArrow} </span>
+              )}
+              {stats.changeText}
+            </StableValue>
           </span>
         </div>
 
         <div className="detail-stats">
-          <Metric label="24h high" value={stats.high} />
-          <Metric label="24h low" value={stats.low} />
-          <Metric label="24h volume" value={stats.quoteVolume} />
+          <Metric
+            label="24h high"
+            value={stats.high}
+            valueChars={PRICE_CHARS}
+          />
+          <Metric label="24h low" value={stats.low} valueChars={PRICE_CHARS} />
+          <Metric
+            label="24h volume"
+            value={stats.quoteVolume}
+            valueChars={VOLUME_CHARS}
+          />
         </div>
 
         <ConnectionDetails className="detail-connection" />
