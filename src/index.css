@@ -420,7 +420,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    min-height: 18px;
+    /* loaded row height, shared with the skeleton so data never resizes it */
+    min-height: 20px;
   }
 
   .ticker-pair {
@@ -545,8 +546,11 @@
     line-height: 16px;
   }
 
+  .stable-value {
+    display: inline-block;
+  }
+
   .metric-value {
-    min-width: 0;
     color: var(--terminal-secondary);
     font-size: 11px;
     line-height: 16px;
@@ -555,6 +559,8 @@
   }
 
   .ticker-volume {
+    /* loaded row height (border + padding + value line), as above */
+    min-height: 26px;
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--terminal-line);
